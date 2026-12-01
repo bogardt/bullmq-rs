@@ -57,6 +57,11 @@ flow behavior needed for real interoperability between Rust and Node:
   `remove_job_scheduler`
 - `get_next_job`, `extend_job_locks` (manual processing)
 - `rate_limit`, `remove_rate_limit_key` (dynamic queue-level rate limiting)
+- `set_global_concurrency`, `get_global_concurrency`,
+  `remove_global_concurrency` and `set_global_rate_limit`,
+  `get_global_rate_limit`, `remove_global_rate_limit` (queue meta
+  `concurrency` / `max` / `duration`, enforced by `moveToActive`, the
+  `moveToFinished` fetch-next path and `retryJob`, whichever side set them)
 
 ### Worker/runtime behavior
 
@@ -120,14 +125,6 @@ flow behavior needed for real interoperability between Rust and Node:
   Node.js worker retrying the same job reads only `delay` and applies its
   native, uncapped exponential backoff.
 
-### Global concurrency
-
-- No `Queue.set_global_concurrency` / `get_global_concurrency` API
-- The add-side Lua honors a `meta.concurrency` field set by Node
-  (`getTargetQueueList` routes and signals markers accordingly), but the
-  ported `moveToActive-11.lua` does not check it — a Rust worker will not
-  enforce a cap set via Node's `queue.setGlobalConcurrency()`
-
 ### Deduplication
 
 - `replace` / `extend` / `keepLastIfActive` modes are not exposed
@@ -168,8 +165,8 @@ flow behavior needed for real interoperability between Rust and Node:
 
 ## Verification
 
-- `cargo test --test unit_tests` — 39 tests
+- `cargo test --test unit_tests` — 40 tests
 - `cargo test --lib` — 9 tests
 - `cargo test --test integration_tests -- --ignored --test-threads=1` —
-  92 tests against a live Redis 7
+  97 tests against a live Redis 7
 - CI `compat` job — cross-language wire checks in both directions

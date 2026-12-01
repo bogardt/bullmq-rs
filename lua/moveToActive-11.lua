@@ -21,15 +21,25 @@
   ARGV[6] = rate limiter max jobs ("" when no limiter)
   ARGV[7] = rate limiter duration in milliseconds ("" when no limiter)
 
+  Queue-level settings read from the meta hash (written by
+  Queue::set_global_concurrency / set_global_rate_limit, or by Node's
+  queue.setGlobalConcurrency() / queue.setGlobalRateLimit()):
+    concurrency     -> no job moves to active while LLEN(active) >= concurrency
+    max, duration   -> global rate limit; meta.max takes precedence over the
+                       worker's max, the worker's duration over meta.duration
+                       (same precedence as BullMQ)
+
   Returns:
     Array with [jobId, jobData...] on success, or nil/0 if no jobs.
     When rate limited: {0, 0, rateLimitedNextTtl, 0}.
+    When paused or at the global concurrency cap: nil.
 
   Ported from BullMQ (stripped: groups, parent/flow).
 ]]
 local rcall = redis.call
 
 --@include "addBaseMarkerIfNeeded"
+--@include "getTargetQueueList"
 --@include "getPriorityScore"
 --@include "getDelayedScore"
 --@include "addDelayMarkerIfNeeded"
@@ -53,13 +63,14 @@ local lockDuration = tonumber(ARGV[2])
 local timestamp = tonumber(ARGV[3])
 local maxEvents = tonumber(ARGV[4]) or 10000
 local jobKeyPrefix = ARGV[5]
-local maxJobs = tonumber(ARGV[6])
-local limiterDuration = tonumber(ARGV[7])
+local target, isPausedOrMaxed, rateLimitMax, rateLimitDuration =
+  getTargetQueueList(metaKey, activeKey, waitKey, pausedKey)
+local maxJobs = tonumber(rateLimitMax) or tonumber(ARGV[6])
+local limiterDuration = tonumber(ARGV[7]) or tonumber(rateLimitDuration)
 
--- 1. Promote any delayed jobs that are ready
-local isPaused = rcall("HEXISTS", metaKey, "paused") == 1
-promoteDelayedJobs(delayedKey, markerKey, waitKey, prioritizedKey,
-                   eventsKey, jobKeyPrefix, timestamp, pcKey, isPaused)
+-- 1. Promote any delayed jobs that are ready (into paused when paused)
+promoteDelayedJobs(delayedKey, markerKey, target, prioritizedKey,
+                   eventsKey, jobKeyPrefix, timestamp, pcKey, isPausedOrMaxed)
 
 -- Check if we are rate limited first.
 local expireTime = getRateLimitTTL(maxJobs, rateLimiterKey)
@@ -67,7 +78,8 @@ if expireTime > 0 then
   return {0, 0, expireTime, 0}
 end
 
-if isPaused then
+-- Paused, or the global concurrency cap is reached.
+if isPausedOrMaxed then
   return nil
 end
 
@@ -95,7 +107,7 @@ local jobKey = jobKeyPrefix .. jobId
 local lockKey = jobKey .. ":lock"
 
 -- Check if we need to perform rate limiting.
-if maxJobs then
+if maxJobs and limiterDuration then
   local jobCounter = tonumber(rcall("INCR", rateLimiterKey))
   if jobCounter == 1 then
     local integerDuration = math.floor(math.abs(limiterDuration))
