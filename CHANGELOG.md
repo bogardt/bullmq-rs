@@ -7,7 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Global concurrency** — `Queue::set_global_concurrency`,
+  `get_global_concurrency` and `remove_global_concurrency`, the
+  equivalents of Node BullMQ's `queue.setGlobalConcurrency()` family. They
+  cap the number of simultaneously active jobs across every worker of a
+  queue, Rust and Node.js alike.
+- **Global rate limit** — `Queue::set_global_rate_limit`,
+  `get_global_rate_limit` and `remove_global_rate_limit` (Node's
+  `queue.setGlobalRateLimit()`), applied to every worker, including those
+  created without `WorkerBuilder::limiter`.
+
 ### Fixed
+
+- **Workers ignored the global concurrency cap and global rate limit set
+  from Node.js** — `moveToActive`, the `moveToFinished` fetch-next path and
+  `retryJob` now read `concurrency`, `max` and `duration` from the queue
+  meta hash, like BullMQ. Previously a bullmq-rs worker kept pulling jobs
+  past a cap set by `queue.setGlobalConcurrency()`.
+- **Paused queues promoted delayed jobs into `wait`** — when a worker
+  promoted ready delayed jobs on a paused queue, they were pushed to `wait`
+  instead of `paused`. Node's `queue.resume()` moves the paused list with
+  `RENAME paused wait`, which overwrote those jobs: they were lost from
+  every list. They now land in `paused`, like BullMQ.
 
 - **Exponential backoff wire compatibility** — `BackoffStrategy::Exponential`
   now serializes its delay as `delay` instead of `base`, matching BullMQ

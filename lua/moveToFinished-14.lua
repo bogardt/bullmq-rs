@@ -162,11 +162,16 @@ end
 
 -- 7. If fetchNext requested, try to get the next job (same logic as moveToActive)
 if fetchNext == 1 then
-  local isPaused = rcall("HEXISTS", metaKey, "paused") == 1
+  -- Honors the queue's paused flag, global concurrency and global rate limit
+  -- (meta.concurrency / meta.max / meta.duration), like moveToActive.
+  local target, isPausedOrMaxed, rateLimitMax, rateLimitDuration =
+    getTargetQueueList(metaKey, activeKey, waitKey, pausedKey)
+  maxJobs = tonumber(rateLimitMax) or maxJobs
+  limiterDuration = limiterDuration or tonumber(rateLimitDuration)
 
-  -- Promote delayed jobs
-  promoteDelayedJobs(delayedKey, markerKey, waitKey, prioritizedKey,
-                     eventsKey, jobKeyPrefix, timestamp, pcKey, isPaused)
+  -- Promote delayed jobs (into paused when paused)
+  promoteDelayedJobs(delayedKey, markerKey, target, prioritizedKey,
+                     eventsKey, jobKeyPrefix, timestamp, pcKey, isPausedOrMaxed)
 
   -- Check if we are rate limited first.
   local expireTime = getRateLimitTTL(maxJobs, rateLimiterKey)
@@ -174,7 +179,7 @@ if fetchNext == 1 then
     return {0, 0, expireTime, 0}
   end
 
-  if isPaused then
+  if isPausedOrMaxed then
     return 0
   end
 
@@ -200,7 +205,7 @@ if fetchNext == 1 then
   local nextLockKey = nextJobKey .. ":lock"
 
   -- Check if we need to perform rate limiting.
-  if maxJobs then
+  if maxJobs and limiterDuration then
     local jobCounter = tonumber(rcall("INCR", rateLimiterKey))
     if jobCounter == 1 then
       local integerDuration = math.floor(math.abs(limiterDuration))
