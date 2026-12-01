@@ -34,7 +34,10 @@ ecosystem tooling works out of the box against queues produced by
   or fixed intervals, `limit`, start/end dates; workers reschedule the next
   iteration automatically.
 - **Rate limiting** — `max` jobs per `duration` window, shared across all
-  workers of a queue (including Node.js ones).
+  workers of a queue (including Node.js ones), set per worker or for the
+  whole queue with `Queue::set_global_rate_limit`.
+- **Global concurrency** — `Queue::set_global_concurrency` caps active jobs
+  across every worker of a queue, Rust and Node.js alike.
 - **Deduplication** — `JobOptions::deduplication { id, ttl }`; duplicate adds
   return the existing job.
 - **Queue retention** — `clean(grace, limit, state)` and `obliterate(force)`.

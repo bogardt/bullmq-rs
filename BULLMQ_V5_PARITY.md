@@ -47,7 +47,8 @@ flow behavior needed for real interoperability between Rust and Node:
 - `add`, `add_bulk`, `get_job`, `get_job_counts`, `count`
 - `get_job_ids`, `get_jobs`, `get_waiting`, `get_active`, `get_delayed`,
   `get_prioritized`, `get_completed`, `get_failed`, `get_waiting_children`
-- `remove`, `drain`, `clean`, `obliterate`
+- `remove` (children removed by default, like Node; opt out with
+  `remove_with_options`), `drain`, `clean`, `obliterate`
 - `retry_jobs`, `promote_jobs`
 - `pause`, `resume`, `is_paused`
 - `add_log`, `get_logs`
@@ -56,6 +57,11 @@ flow behavior needed for real interoperability between Rust and Node:
   `remove_job_scheduler`
 - `get_next_job`, `extend_job_locks` (manual processing)
 - `rate_limit`, `remove_rate_limit_key` (dynamic queue-level rate limiting)
+- `set_global_concurrency`, `get_global_concurrency`,
+  `remove_global_concurrency` and `set_global_rate_limit`,
+  `get_global_rate_limit`, `remove_global_rate_limit` (queue meta
+  `concurrency` / `max` / `duration`, enforced by `moveToActive`, the
+  `moveToFinished` fetch-next path and `retryJob`, whichever side set them)
 
 ### Worker/runtime behavior
 
@@ -122,14 +128,6 @@ flow behavior needed for real interoperability between Rust and Node:
   Node.js worker retrying the same job reads only `delay` and applies its
   native, uncapped exponential backoff.
 
-### Global concurrency
-
-- No `Queue.set_global_concurrency` / `get_global_concurrency` API
-- The add-side Lua honors a `meta.concurrency` field set by Node
-  (`getTargetQueueList` routes and signals markers accordingly), but the
-  ported `moveToActive-11.lua` does not check it — a Rust worker will not
-  enforce a cap set via Node's `queue.setGlobalConcurrency()`
-
 ### Deduplication
 
 - `replace` / `extend` / `keepLastIfActive` modes are not exposed
@@ -161,18 +159,14 @@ flow behavior needed for real interoperability between Rust and Node:
 - `getFlow(...)`, dependency pagination / cursors
 - ignored / failed dependency buckets and failure-policy variants
 
-### Queue
-
-- `Queue::remove` keeps children (Node defaults to `removeChildren: true`)
-
 ### Out of scope (design discussion first)
 
 - Sandboxed processors (separate-process handlers)
 
 ## Verification
 
-- `cargo test --test unit_tests` — 39 tests
+- `cargo test --test unit_tests` — 40 tests
 - `cargo test --lib` — 9 tests
 - `cargo test --test integration_tests -- --ignored --test-threads=1` —
-  92 tests against a live Redis 7
+  97 tests against a live Redis 7
 - CI `compat` job — cross-language wire checks in both directions

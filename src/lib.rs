@@ -82,6 +82,6 @@ pub use tokio_util::sync::CancellationToken;
 pub use types::{
     BackoffStrategy, DeduplicationOptions, JobDependencies, JobOptions, JobOptionsBuilder,
     JobScheduler, JobSchedulerTemplate, JobState, Metrics, MetricsMeta, MetricsOptions,
-    RateLimiterOptions, RepeatOptions, RepeatOptionsBuilder, WorkerOptions,
+    RateLimiterOptions, RemoveOptions, RepeatOptions, RepeatOptionsBuilder, WorkerOptions,
 };
 pub use worker::{Worker, WorkerBuilder, WorkerEvent, WorkerHandle};

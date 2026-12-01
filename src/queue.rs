@@ -17,8 +17,8 @@ use crate::scripts::commands::{
 };
 use crate::scripts::ScriptLoader;
 use crate::types::{
-    JobOptions, JobScheduler, JobSchedulerTemplate, JobState, Metrics, RepeatOptions,
-    DEFAULT_MAX_EVENTS,
+    JobOptions, JobScheduler, JobSchedulerTemplate, JobState, Metrics, RateLimiterOptions,
+    RemoveOptions, RepeatOptions, DEFAULT_MAX_EVENTS,
 };
 
 /// JavaScript `Number.MAX_SAFE_INTEGER`, the limiter value Node writes for a
@@ -595,10 +595,21 @@ impl<T: Serialize + DeserializeOwned + Send + Sync + 'static> Queue<T> {
     /// Remove a job by its ID from all states and delete all of its data,
     /// including the deduplication key it owns (`de:<id>`).
     ///
-    /// Mirrors Node BullMQ `Queue.remove` (removeJob-2.lua), except children
-    /// are kept (Node defaults to `removeChildren: true`). Fails when the job
-    /// is locked by a worker or is the current iteration of a job scheduler.
+    /// Mirrors Node BullMQ `queue.remove(id)` (removeJob-2.lua): the job's
+    /// children are removed too, recursively and across queues. Use
+    /// [`Queue::remove_with_options`] to keep them.
+    ///
+    /// Fails when the job (or one of its children) is locked by a worker, or
+    /// when the job is the current iteration of a job scheduler.
     pub async fn remove(&self, job_id: &str) -> BullmqResult<()> {
+        self.remove_with_options(job_id, RemoveOptions::default())
+            .await
+    }
+
+    /// [`Queue::remove`] with explicit options, e.g.
+    /// `RemoveOptions { remove_children: false }` to keep the children
+    /// (Node `queue.remove(id, { removeChildren: false })`).
+    pub async fn remove_with_options(&self, job_id: &str, opts: RemoveOptions) -> BullmqResult<()> {
         let mut conn = self.conn.clone();
         remove_job::remove_job(
             &self.scripts,
@@ -606,7 +617,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync + 'static> Queue<T> {
             &self.prefix,
             &self.name,
             job_id,
-            false,
+            opts.remove_children,
         )
         .await
     }
@@ -791,7 +802,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync + 'static> Queue<T> {
     ///
     /// Sets the limiter key to `Number.MAX_SAFE_INTEGER` with a `PX` expiry,
     /// exactly like Node BullMQ `Queue.rateLimit`. Workers configured with
-    /// [`RateLimiterOptions`](crate::RateLimiterOptions) will not fetch jobs
+    /// [`RateLimiterOptions`] will not fetch jobs
     /// until the key expires (or [`Queue::remove_rate_limit_key`] is called).
     pub async fn rate_limit(&self, duration: std::time::Duration) -> BullmqResult<()> {
         let mut conn = self.conn.clone();
@@ -815,6 +826,118 @@ impl<T: Serialize + DeserializeOwned + Send + Sync + 'static> Queue<T> {
             .query_async(&mut conn)
             .await?;
         Ok(deleted > 0)
+    }
+
+    /// Cap the number of jobs processed simultaneously across **all**
+    /// workers of this queue (Rust and Node.js alike).
+    ///
+    /// Stored as `concurrency` in the queue's meta hash, exactly like Node
+    /// BullMQ `queue.setGlobalConcurrency()`: workers stop moving jobs to
+    /// active while the active list holds `concurrency` jobs or more. This
+    /// is independent from (and combines with) each worker's local
+    /// [`WorkerBuilder::concurrency`](crate::WorkerBuilder::concurrency).
+    ///
+    /// Returns an error when `concurrency` is `0`, which would stop all
+    /// processing; use [`Queue::pause`] for that.
+    pub async fn set_global_concurrency(&self, concurrency: u32) -> BullmqResult<()> {
+        if concurrency == 0 {
+            return Err(BullmqError::Other(
+                "global concurrency must be at least 1".into(),
+            ));
+        }
+        let mut conn = self.conn.clone();
+        redis::cmd("HSET")
+            .arg(self.key("meta"))
+            .arg("concurrency")
+            .arg(concurrency)
+            .query_async::<()>(&mut conn)
+            .await?;
+        Ok(())
+    }
+
+    /// The global concurrency cap set by [`Queue::set_global_concurrency`]
+    /// (or Node's `queue.setGlobalConcurrency()`), or `None` when unset.
+    pub async fn get_global_concurrency(&self) -> BullmqResult<Option<u32>> {
+        let mut conn = self.conn.clone();
+        let value: Option<String> = redis::cmd("HGET")
+            .arg(self.key("meta"))
+            .arg("concurrency")
+            .query_async(&mut conn)
+            .await?;
+        Ok(value.and_then(|v| v.parse().ok()))
+    }
+
+    /// Remove the global concurrency cap.
+    pub async fn remove_global_concurrency(&self) -> BullmqResult<()> {
+        let mut conn = self.conn.clone();
+        redis::cmd("HDEL")
+            .arg(self.key("meta"))
+            .arg("concurrency")
+            .query_async::<()>(&mut conn)
+            .await?;
+        Ok(())
+    }
+
+    /// Rate-limit the whole queue to `limiter.max` jobs per
+    /// `limiter.duration`, for every worker (Rust and Node.js alike), even
+    /// those created without [`WorkerBuilder::limiter`](crate::WorkerBuilder::limiter).
+    ///
+    /// Stored as `max` / `duration` in the queue's meta hash, exactly like
+    /// Node BullMQ `queue.setGlobalRateLimit()`. When a worker also has its
+    /// own limiter, the global `max` takes precedence over the worker's and
+    /// the worker's `duration` over the global one (BullMQ semantics).
+    ///
+    /// Returns an error when `max` is `0` or `duration` is shorter than 1 ms.
+    pub async fn set_global_rate_limit(&self, limiter: RateLimiterOptions) -> BullmqResult<()> {
+        let duration_ms = limiter.duration.as_millis() as u64;
+        if limiter.max == 0 || duration_ms == 0 {
+            return Err(BullmqError::Other(
+                "global rate limit needs max >= 1 and duration >= 1ms".into(),
+            ));
+        }
+        let mut conn = self.conn.clone();
+        redis::cmd("HSET")
+            .arg(self.key("meta"))
+            .arg("max")
+            .arg(limiter.max)
+            .arg("duration")
+            .arg(duration_ms)
+            .query_async::<()>(&mut conn)
+            .await?;
+        Ok(())
+    }
+
+    /// The global rate limit set by [`Queue::set_global_rate_limit`] (or
+    /// Node's `queue.setGlobalRateLimit()`), or `None` when unset.
+    pub async fn get_global_rate_limit(&self) -> BullmqResult<Option<RateLimiterOptions>> {
+        let mut conn = self.conn.clone();
+        let (max, duration): (Option<String>, Option<String>) = redis::cmd("HMGET")
+            .arg(self.key("meta"))
+            .arg("max")
+            .arg("duration")
+            .query_async(&mut conn)
+            .await?;
+        let max = max.and_then(|v| v.parse::<u64>().ok());
+        let duration = duration.and_then(|v| v.parse::<u64>().ok());
+        Ok(match (max, duration) {
+            (Some(max), Some(ms)) => Some(RateLimiterOptions {
+                max,
+                duration: std::time::Duration::from_millis(ms),
+            }),
+            _ => None,
+        })
+    }
+
+    /// Remove the global rate limit.
+    pub async fn remove_global_rate_limit(&self) -> BullmqResult<()> {
+        let mut conn = self.conn.clone();
+        redis::cmd("HDEL")
+            .arg(self.key("meta"))
+            .arg("max")
+            .arg("duration")
+            .query_async::<()>(&mut conn)
+            .await?;
+        Ok(())
     }
 
     /// Remove jobs in a given state older than the grace period.
