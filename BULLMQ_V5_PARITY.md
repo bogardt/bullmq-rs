@@ -76,7 +76,10 @@ flow behavior needed for real interoperability between Rust and Node:
 - Metrics collection (`WorkerOptions::metrics`)
 - Automatic rescheduling of repeatable jobs (next iteration on finish)
 - `WorkerHandle`: `pause(do_not_wait_active)`, `resume`, `is_paused`,
-  `is_running`, `cancel_job`, graceful `shutdown`/`wait`
+  `is_running`, `cancel_job`, graceful `shutdown`/`wait`. A cancelled
+  handler gets the `CancellationToken` signal (Node's `AbortSignal`); if it
+  has not returned after a 5s grace period its future is dropped and the
+  job goes through the normal failure path (retry or fail) right away
 - Callbacks: `on_completed`, `on_failed`, `on_active`, `on_error`
 - Typed local worker events: `WorkerHandle::subscribe()` returns a
   `tokio::sync::broadcast` receiver of `WorkerEvent` (`Active`, `Completed`,
@@ -137,9 +140,6 @@ flow behavior needed for real interoperability between Rust and Node:
 
 ### Worker
 
-- A cancelled job (`cancel_job` triggers the handler's
-  `CancellationToken`, then drops the future after a grace period) is
-  requeued via stalled recovery rather than being finished immediately
 - Node's stringly-typed worker `EventEmitter` is replaced by the typed
   `WorkerEvent` broadcast (`WorkerHandle::subscribe`); lagging subscribers
   skip events (broadcast semantics, `RecvError::Lagged`) — use

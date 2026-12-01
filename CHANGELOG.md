@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A force-cancelled job is finished immediately** — when a handler does
+  not stop within the 5s grace period after `WorkerHandle::cancel_job`, its
+  future is dropped and the job now goes through the normal failure path
+  right away (retried with backoff if attempts remain, otherwise failed
+  with `"job cancelled: …"`; `on_failed` / `WorkerEvent::Failed` fire).
+  Previously it stayed in `active` until its lock expired and the stalled
+  checker recovered it, which with `skip_stalled_check(true)` meant never.
 - **Workers ignored the global concurrency cap and global rate limit set
   from Node.js** — `moveToActive`, the `moveToFinished` fetch-next path and
   `retryJob` now read `concurrency`, `max` and `duration` from the queue
