@@ -5,7 +5,7 @@ All notable changes to `bullmq-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.3.0] — 2026-12-01
 
 ### Added
 
@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_global_rate_limit` and `remove_global_rate_limit` (Node's
   `queue.setGlobalRateLimit()`), applied to every worker, including those
   created without `WorkerBuilder::limiter`.
+- **`JobOptionsBuilder` and `RepeatOptionsBuilder`** — chainable builders
+  for `JobOptions` and `RepeatOptions`, re-exported from the crate root
+  ([#20](https://github.com/bogardt/bullmq-rs/pull/20)).
 
 ### Changed
 
@@ -48,7 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of `paused`. Node's `queue.resume()` moves the paused list with
   `RENAME paused wait`, which overwrote those jobs: they were lost from
   every list. They now land in `paused`, like BullMQ.
-
+- **A job could run twice when a worker was at capacity** — the fetch loop
+  claimed a job before waiting for a free concurrency slot, so the claimed
+  job's lock was not renewed while it waited. Once the wait exceeded
+  `lock_duration` the stalled checker handed it to another worker, and the
+  original worker later ran its stale copy. The worker now reserves a slot
+  before claiming a job
+  ([#21](https://github.com/bogardt/bullmq-rs/pull/21)).
 - **Exponential backoff wire compatibility** — `BackoffStrategy::Exponential`
   now serializes its delay as `delay` instead of `base`, matching BullMQ
   Node.js's native `BackoffOptions`. Jobs with exponential backoff produced
@@ -255,7 +264,8 @@ The Lua scripts under `lua/` are ports of [BullMQ](https://github.com/taskforces
 
 - First public release.
 
-[Unreleased]: https://github.com/bogardt/bullmq-rs/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/bogardt/bullmq-rs/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/bogardt/bullmq-rs/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/bogardt/bullmq-rs/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/bogardt/bullmq-rs/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/bogardt/bullmq-rs/compare/v1.1.0...v2.0.0

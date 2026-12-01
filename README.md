@@ -66,7 +66,7 @@ Node v5, see [BULLMQ_V5_PARITY.md](BULLMQ_V5_PARITY.md).
 
 ```toml
 [dependencies]
-bullmq-rs = "2.2"
+bullmq-rs = "2.3"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
