@@ -335,7 +335,8 @@ let handle = worker.start_with_signal(|job, token| async move {
         _ = do_work(&job) => Ok(()),
     }
 }).await?;
-handle.cancel_job(&job_id);  // triggers the token, force-aborts after 5s
+handle.cancel_job(&job_id);  // triggers the token; after 5s the handler is
+                             // dropped and the job fails (or retries)
 ```
 
 ### Metrics

@@ -208,10 +208,15 @@ impl WorkerHandle {
     /// the job. If the handler has not finished after a 5-second grace
     /// period (always the case for [`Worker::start`] handlers, which never
     /// see the token), its future is dropped at the next await point with no
-    /// chance to clean up. In that case the job is NOT moved to a finished
-    /// state: it stays in the active list with its lock, the lock then
-    /// expires (this worker stops extending it), and the stalled-job checker
-    /// eventually requeues or fails it according to `max_stalled_count`.
+    /// chance to clean up, and the job immediately goes through the normal
+    /// failure path, as if the handler had returned an error ("job
+    /// cancelled: …"): it is retried with backoff when attempts remain,
+    /// otherwise moved to failed. `on_failed` and [`WorkerEvent::Failed`]
+    /// fire as for any failure, after [`WorkerEvent::Cancelled`].
+    ///
+    /// Like Node's `worker.cancelJob()`, cancellation does not skip retries:
+    /// a handler that wants a cancelled job to fail for good should return
+    /// an error and the job should be created with `attempts: 1`.
     pub fn cancel_job(&self, job_id: &str) -> bool {
         let token = self
             .cancellations
@@ -929,17 +934,27 @@ impl<T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static> Worker<T> 
                                     .expect("cancellations mutex poisoned")
                                     .remove(&job_id);
 
+                                // A cancelled handler that did not exit within
+                                // the grace period has been dropped: finish the
+                                // job right away through the normal failure path
+                                // (retry or fail), as if the handler had returned
+                                // an error, instead of leaving it in active until
+                                // the stalled checker recovers it. The job is
+                                // still locked by this worker at this point.
+                                let handler_outcome = handler_outcome.unwrap_or_else(|| {
+                                    tracing::warn!(
+                                        "Job {} cancelled and not stopped within {:?}, failing it",
+                                        job_id,
+                                        CANCEL_GRACE_PERIOD
+                                    );
+                                    Err(Box::new(BullmqError::Other(format!(
+                                        "job cancelled: handler did not stop within the {}s grace period",
+                                        CANCEL_GRACE_PERIOD.as_secs()
+                                    ))) as Box<dyn std::error::Error + Send + Sync>)
+                                });
+
                                 match handler_outcome {
-                                    None => {
-                                        // Cancelled: drop the job without finishing it.
-                                        // Its lock expires once removed from active_jobs
-                                        // below, and the stalled checker requeues it.
-                                        tracing::warn!(
-                                            "Job {} cancelled, it will be recovered by the stalled checker",
-                                            job_id
-                                        );
-                                    }
-                                    Some(Ok(())) => {
+                                    Ok(()) => {
                                         // Success: call moveToFinished(completed).
                                         // Skip fetchNext while paused so the pause settles
                                         // instead of prefetching more work.
@@ -1053,7 +1068,7 @@ impl<T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static> Worker<T> 
 
                                         tracing::debug!("Job {} completed", job_id);
                                     }
-                                    Some(Err(err))
+                                    Err(err)
                                         if err
                                             .downcast_ref::<BullmqError>()
                                             .map(|e| matches!(e, BullmqError::RateLimited))
@@ -1095,7 +1110,7 @@ impl<T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static> Worker<T> 
                                             }
                                         }
                                     }
-                                    Some(Err(err)) => {
+                                    Err(err) => {
                                         let new_attempts = job.attempts_made + 1;
                                         let max_attempts = job.opts.attempts.unwrap_or(1);
 

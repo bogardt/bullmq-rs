@@ -5062,35 +5062,38 @@ async fn test_cancel_job_aborts_handler() {
         "second cancel of the same job should return false"
     );
 
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The handler ignores the token: after the 5s grace period its future is
+    // dropped and the job is failed right away (attempts defaults to 1),
+    // without waiting for the stalled checker (disabled here).
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    let failed = loop {
+        let mut current = queue.get_job(&job.id).await.unwrap().unwrap();
+        let state = current.get_state().await.unwrap();
+        if state == JobState::Failed {
+            break current;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cancelled job should be failed after the grace period, state is {:?}",
+            state
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        failed
+            .failed_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("job cancelled"),
+        "unexpected failed reason: {:?}",
+        failed.failed_reason
+    );
     assert_eq!(
         completed.load(Ordering::SeqCst),
         0,
         "the handler future must have been aborted"
     );
-
-    // The job is neither completed nor failed: it stays in the active list
-    // (with its lock left to expire) until a stalled checker recovers it.
-    // Waiting for stalled recovery is too slow for this test, so only the
-    // not-finished + still-active state is asserted.
-    let mut raw = raw_redis_conn().await;
-    let completed_count: u64 = redis::cmd("ZCARD")
-        .arg(format!("bull:{}:completed", qname))
-        .query_async(&mut raw)
-        .await
-        .unwrap();
-    assert_eq!(completed_count, 0);
-    let active: Vec<String> = redis::cmd("LRANGE")
-        .arg(format!("bull:{}:active", qname))
-        .arg(0)
-        .arg(-1)
-        .query_async(&mut raw)
-        .await
-        .unwrap();
-    assert!(
-        active.contains(&job.id),
-        "cancelled job should still be in active"
-    );
+    assert_eq!(queue.get_active_count().await.unwrap(), 0);
 
     handle.shutdown();
     handle.wait().await.unwrap();
