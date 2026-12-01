@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`Queue::remove` and `Job::remove` now remove the job's children** —
+  recursively and across queues, matching the default of Node BullMQ's
+  `queue.remove(id)` / `job.remove()` (`removeChildren: true`). Previously
+  children were kept and orphaned. As in Node, the removal now fails when a
+  child is locked by a worker. To keep the previous behavior, call
+  `remove_with_options(id, RemoveOptions { remove_children: false })` (or
+  `Job::remove_with_options`).
+
 ### Fixed
 
 - **Exponential backoff wire compatibility** — `BackoffStrategy::Exponential`

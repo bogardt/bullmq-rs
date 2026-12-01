@@ -10,7 +10,7 @@ use crate::error::{BullmqError, BullmqResult};
 use crate::queue_events::{QueueEvent, QueueEvents};
 use crate::scripts::commands::key as build_key;
 use crate::scripts::ScriptLoader;
-use crate::types::{JobDependencies, JobOptions, JobState};
+use crate::types::{JobDependencies, JobOptions, JobState, RemoveOptions};
 
 /// Returns the current time as milliseconds since the Unix epoch.
 fn now_ms() -> u64 {
@@ -505,9 +505,19 @@ impl<T: Serialize + DeserializeOwned> Job<T> {
     /// Remove this job from the queue.
     ///
     /// Atomically removes the job from all states and deletes all of its
-    /// data, including the deduplication key it owns (`de:<id>`). Fails when
-    /// the job is locked by a worker or belongs to a job scheduler.
+    /// data, including the deduplication key it owns (`de:<id>`). Like Node
+    /// `job.remove()`, its children are removed too, recursively and across
+    /// queues; use [`Job::remove_with_options`] to keep them.
+    ///
+    /// Fails when the job (or one of its children) is locked by a worker, or
+    /// when it belongs to a job scheduler.
     pub async fn remove(&self) -> BullmqResult<()> {
+        self.remove_with_options(RemoveOptions::default()).await
+    }
+
+    /// [`Job::remove`] with explicit options, e.g.
+    /// `RemoveOptions { remove_children: false }` to keep the children.
+    pub async fn remove_with_options(&self, opts: RemoveOptions) -> BullmqResult<()> {
         let ctx = self.ctx()?;
         let mut conn = ctx.conn.clone();
         crate::scripts::commands::remove_job::remove_job(
@@ -516,7 +526,7 @@ impl<T: Serialize + DeserializeOwned> Job<T> {
             &ctx.prefix,
             &ctx.queue_name,
             &self.id,
-            false,
+            opts.remove_children,
         )
         .await
     }

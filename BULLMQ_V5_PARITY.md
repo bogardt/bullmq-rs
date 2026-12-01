@@ -47,7 +47,8 @@ flow behavior needed for real interoperability between Rust and Node:
 - `add`, `add_bulk`, `get_job`, `get_job_counts`, `count`
 - `get_job_ids`, `get_jobs`, `get_waiting`, `get_active`, `get_delayed`,
   `get_prioritized`, `get_completed`, `get_failed`, `get_waiting_children`
-- `remove`, `drain`, `clean`, `obliterate`
+- `remove` (children removed by default, like Node; opt out with
+  `remove_with_options`), `drain`, `clean`, `obliterate`
 - `retry_jobs`, `promote_jobs`
 - `pause`, `resume`, `is_paused`
 - `add_log`, `get_logs`
@@ -160,10 +161,6 @@ flow behavior needed for real interoperability between Rust and Node:
 
 - `getFlow(...)`, dependency pagination / cursors
 - ignored / failed dependency buckets and failure-policy variants
-
-### Queue
-
-- `Queue::remove` keeps children (Node defaults to `removeChildren: true`)
 
 ### Out of scope (design discussion first)
 
