@@ -2342,7 +2342,15 @@ async fn test_flow_remove_and_drain_cleanup_waiting_children_and_dependencies() 
     let child_id = node.children[0].job.id.clone();
     let parent_deps_key = format!("bull:{}:{}:dependencies", qname, parent_id);
 
-    queue.remove(&parent_id).await.unwrap();
+    queue
+        .remove_with_options(
+            &parent_id,
+            RemoveOptions {
+                remove_children: false,
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(queue.get_waiting_children_count().await.unwrap(), 0);
 
     let mut raw = raw_redis_conn().await;
@@ -2381,6 +2389,102 @@ async fn test_flow_remove_and_drain_cleanup_waiting_children_and_dependencies() 
         .await
         .unwrap();
     assert!(!third_deps_exists);
+}
+
+#[tokio::test]
+#[ignore = "requires running Redis"]
+async fn test_remove_parent_removes_children_by_default_across_queues() {
+    let parent_q = unique_queue_name();
+    let child_q = unique_queue_name();
+    let conn = redis_conn();
+
+    let parent_queue = QueueBuilder::new(&parent_q)
+        .connection(conn.clone())
+        .build::<TestJob>()
+        .await
+        .unwrap();
+    let child_queue = QueueBuilder::new(&child_q)
+        .connection(conn.clone())
+        .build::<TestJob>()
+        .await
+        .unwrap();
+    let producer = FlowProducerBuilder::new()
+        .connection(conn.clone())
+        .build()
+        .await
+        .unwrap();
+
+    let leaf = |queue_name: &str, value: &str| FlowJob {
+        name: value.into(),
+        queue_name: queue_name.into(),
+        data: TestJob {
+            value: value.into(),
+        },
+        prefix: None,
+        opts: None,
+        children: vec![],
+    };
+    // parent (parent_q) -> [child (child_q) -> [grandchild (child_q)], sibling (parent_q)]
+    let flow = FlowJob {
+        name: "parent".into(),
+        queue_name: parent_q.clone(),
+        data: TestJob {
+            value: "parent".into(),
+        },
+        prefix: None,
+        opts: None,
+        children: vec![
+            FlowJob {
+                children: vec![leaf(&child_q, "grandchild")],
+                ..leaf(&child_q, "child")
+            },
+            leaf(&parent_q, "sibling"),
+        ],
+    };
+
+    // Queue::remove (default options) removes the whole tree.
+    let node = producer.add(flow.clone()).await.unwrap();
+    parent_queue.remove(&node.job.id).await.unwrap();
+    assert!(parent_queue.get_job(&node.job.id).await.unwrap().is_none());
+    let child = &node.children[0];
+    assert!(child_queue.get_job(&child.job.id).await.unwrap().is_none());
+    assert!(child_queue
+        .get_job(&child.children[0].job.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(parent_queue
+        .get_job(&node.children[1].job.id)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Job::remove has the same default.
+    let node = producer.add(flow.clone()).await.unwrap();
+    node.job.remove().await.unwrap();
+    assert!(child_queue
+        .get_job(&node.children[0].job.id)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Opting out keeps the children.
+    let node = producer.add(flow).await.unwrap();
+    node.job
+        .remove_with_options(RemoveOptions {
+            remove_children: false,
+        })
+        .await
+        .unwrap();
+    assert!(parent_queue.get_job(&node.job.id).await.unwrap().is_none());
+    assert!(child_queue
+        .get_job(&node.children[0].job.id)
+        .await
+        .unwrap()
+        .is_some());
+
+    parent_queue.obliterate(true).await.unwrap();
+    child_queue.obliterate(true).await.unwrap();
 }
 
 #[tokio::test]

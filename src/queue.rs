@@ -18,7 +18,7 @@ use crate::scripts::commands::{
 use crate::scripts::ScriptLoader;
 use crate::types::{
     JobOptions, JobScheduler, JobSchedulerTemplate, JobState, Metrics, RateLimiterOptions,
-    RepeatOptions, DEFAULT_MAX_EVENTS,
+    RemoveOptions, RepeatOptions, DEFAULT_MAX_EVENTS,
 };
 
 /// JavaScript `Number.MAX_SAFE_INTEGER`, the limiter value Node writes for a
@@ -595,10 +595,21 @@ impl<T: Serialize + DeserializeOwned + Send + Sync + 'static> Queue<T> {
     /// Remove a job by its ID from all states and delete all of its data,
     /// including the deduplication key it owns (`de:<id>`).
     ///
-    /// Mirrors Node BullMQ `Queue.remove` (removeJob-2.lua), except children
-    /// are kept (Node defaults to `removeChildren: true`). Fails when the job
-    /// is locked by a worker or is the current iteration of a job scheduler.
+    /// Mirrors Node BullMQ `queue.remove(id)` (removeJob-2.lua): the job's
+    /// children are removed too, recursively and across queues. Use
+    /// [`Queue::remove_with_options`] to keep them.
+    ///
+    /// Fails when the job (or one of its children) is locked by a worker, or
+    /// when the job is the current iteration of a job scheduler.
     pub async fn remove(&self, job_id: &str) -> BullmqResult<()> {
+        self.remove_with_options(job_id, RemoveOptions::default())
+            .await
+    }
+
+    /// [`Queue::remove`] with explicit options, e.g.
+    /// `RemoveOptions { remove_children: false }` to keep the children
+    /// (Node `queue.remove(id, { removeChildren: false })`).
+    pub async fn remove_with_options(&self, job_id: &str, opts: RemoveOptions) -> BullmqResult<()> {
         let mut conn = self.conn.clone();
         remove_job::remove_job(
             &self.scripts,
@@ -606,7 +617,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync + 'static> Queue<T> {
             &self.prefix,
             &self.name,
             job_id,
-            false,
+            opts.remove_children,
         )
         .await
     }
@@ -791,7 +802,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync + 'static> Queue<T> {
     ///
     /// Sets the limiter key to `Number.MAX_SAFE_INTEGER` with a `PX` expiry,
     /// exactly like Node BullMQ `Queue.rateLimit`. Workers configured with
-    /// [`RateLimiterOptions`](crate::RateLimiterOptions) will not fetch jobs
+    /// [`RateLimiterOptions`] will not fetch jobs
     /// until the key expires (or [`Queue::remove_rate_limit_key`] is called).
     pub async fn rate_limit(&self, duration: std::time::Duration) -> BullmqResult<()> {
         let mut conn = self.conn.clone();

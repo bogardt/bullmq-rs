@@ -492,6 +492,25 @@ impl Default for WorkerOptions {
     }
 }
 
+/// Options for [`Queue::remove_with_options`](crate::Queue::remove_with_options)
+/// and [`Job::remove_with_options`](crate::Job::remove_with_options).
+///
+/// The default matches Node BullMQ's `queue.remove(id)` / `job.remove()`:
+/// the job's children (recursively, across queues) are removed too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoveOptions {
+    /// Also remove the job's children, recursively. Defaults to `true`.
+    pub remove_children: bool,
+}
+
+impl Default for RemoveOptions {
+    fn default() -> Self {
+        Self {
+            remove_children: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct JobDependencies {
     pub processed: HashMap<String, serde_json::Value>,
