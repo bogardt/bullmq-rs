@@ -5935,3 +5935,266 @@ async fn test_worker_events_multiple_subscribers() {
     handle.wait().await.unwrap();
     queue.drain().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Global concurrency / global rate limit (queue meta hash, BullMQ parity)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires running Redis"]
+async fn test_global_concurrency_and_rate_limit_api_roundtrip() {
+    let queue_name = unique_queue_name();
+    let queue = QueueBuilder::new(&queue_name)
+        .connection(redis_conn())
+        .build::<TestJob>()
+        .await
+        .unwrap();
+
+    assert_eq!(queue.get_global_concurrency().await.unwrap(), None);
+    assert!(queue.set_global_concurrency(0).await.is_err());
+    queue.set_global_concurrency(3).await.unwrap();
+    assert_eq!(queue.get_global_concurrency().await.unwrap(), Some(3));
+
+    // Same meta field as Node's queue.setGlobalConcurrency().
+    let mut raw = raw_redis_conn().await;
+    let stored: String = redis::cmd("HGET")
+        .arg(format!("bull:{}:meta", queue_name))
+        .arg("concurrency")
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(stored, "3");
+
+    queue.remove_global_concurrency().await.unwrap();
+    assert_eq!(queue.get_global_concurrency().await.unwrap(), None);
+
+    assert!(queue.get_global_rate_limit().await.unwrap().is_none());
+    assert!(queue
+        .set_global_rate_limit(RateLimiterOptions {
+            max: 0,
+            duration: Duration::from_secs(1),
+        })
+        .await
+        .is_err());
+    queue
+        .set_global_rate_limit(RateLimiterOptions {
+            max: 5,
+            duration: Duration::from_millis(1500),
+        })
+        .await
+        .unwrap();
+    let limit = queue.get_global_rate_limit().await.unwrap().unwrap();
+    assert_eq!(limit.max, 5);
+    assert_eq!(limit.duration, Duration::from_millis(1500));
+    queue.remove_global_rate_limit().await.unwrap();
+    assert!(queue.get_global_rate_limit().await.unwrap().is_none());
+
+    queue.obliterate(true).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires running Redis"]
+async fn test_global_concurrency_caps_active_jobs_across_workers() {
+    let queue_name = unique_queue_name();
+    let queue = QueueBuilder::new(&queue_name)
+        .connection(redis_conn())
+        .build::<TestJob>()
+        .await
+        .unwrap();
+    queue.set_global_concurrency(2).await.unwrap();
+
+    const JOBS: u64 = 8;
+    for i in 0..JOBS {
+        queue
+            .add(
+                "capped",
+                TestJob {
+                    value: format!("job-{}", i),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let in_flight = Arc::new(AtomicU64::new(0));
+    let max_in_flight = Arc::new(AtomicU64::new(0));
+    let completed = Arc::new(AtomicU64::new(0));
+
+    // Two workers with 5 local slots each: only the global cap (2) should
+    // bound simultaneous processing.
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let worker = WorkerBuilder::new(&queue_name)
+            .connection(redis_conn())
+            .concurrency(5)
+            .skip_stalled_check(true)
+            .build::<TestJob>();
+        let in_flight = in_flight.clone();
+        let max_in_flight = max_in_flight.clone();
+        let completed = completed.clone();
+        let handle = worker
+            .start(move |_job| {
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                let completed = completed.clone();
+                async move {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        handles.push(handle);
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while completed.load(Ordering::SeqCst) < JOBS {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected {} jobs to complete within 30s, got {}",
+            JOBS,
+            completed.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    for handle in &handles {
+        handle.shutdown();
+    }
+    for handle in handles {
+        handle.wait().await.unwrap();
+    }
+
+    let peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak <= 2,
+        "global concurrency 2 exceeded: {} jobs ran simultaneously",
+        peak
+    );
+    assert_eq!(peak, 2, "expected the cap to be reached, peak was {}", peak);
+
+    queue.obliterate(true).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires running Redis"]
+async fn test_global_rate_limit_applies_to_worker_without_limiter() {
+    let queue_name = unique_queue_name();
+    let queue = QueueBuilder::new(&queue_name)
+        .connection(redis_conn())
+        .build::<TestJob>()
+        .await
+        .unwrap();
+    queue
+        .set_global_rate_limit(RateLimiterOptions {
+            max: 2,
+            duration: Duration::from_secs(2),
+        })
+        .await
+        .unwrap();
+
+    for i in 0..6 {
+        queue
+            .add(
+                "limited",
+                TestJob {
+                    value: format!("job-{}", i),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let completed = Arc::new(AtomicU64::new(0));
+    let completed_handler = completed.clone();
+    // No WorkerBuilder::limiter: the queue-level limit must still apply.
+    let worker = WorkerBuilder::new(&queue_name)
+        .connection(redis_conn())
+        .concurrency(6)
+        .skip_stalled_check(true)
+        .build::<TestJob>();
+    let handle = worker
+        .start(move |_job| {
+            let completed = completed_handler.clone();
+            async move {
+                completed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let after_one_second = completed.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&after_one_second),
+        "expected 1..=2 jobs after 1s with global limit 2/2s, got {}",
+        after_one_second
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while completed.load(Ordering::SeqCst) < 6 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected all 6 jobs to complete within 10s, got {}",
+            completed.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+    queue.obliterate(true).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires running Redis"]
+async fn test_paused_queue_promotes_delayed_jobs_into_paused_list() {
+    let queue_name = unique_queue_name();
+    let queue = QueueBuilder::new(&queue_name)
+        .connection(redis_conn())
+        .build::<TestJob>()
+        .await
+        .unwrap();
+    queue.pause().await.unwrap();
+
+    queue
+        .add(
+            "delayed",
+            TestJob {
+                value: "later".into(),
+            },
+            Some(JobOptions {
+                delay: Some(Duration::from_millis(100)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // moveToActive promotes ready delayed jobs; on a paused queue they must
+    // land in `paused`, not `wait`.
+    assert!(queue.get_next_job("token").await.unwrap().is_none());
+
+    let mut raw = raw_redis_conn().await;
+    let paused_len: u64 = redis::cmd("LLEN")
+        .arg(format!("bull:{}:paused", queue_name))
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    let wait_len: u64 = redis::cmd("LLEN")
+        .arg(format!("bull:{}:wait", queue_name))
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!((paused_len, wait_len), (1, 0));
+
+    queue.obliterate(true).await.unwrap();
+}

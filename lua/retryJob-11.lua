@@ -33,6 +33,7 @@ local rcall = redis.call
 --@include "removeLock"
 --@include "addBaseMarkerIfNeeded"
 --@include "getPriorityScore"
+--@include "getTargetQueueList"
 
 local activeKey = KEYS[1]
 local waitKey = KEYS[2]
@@ -70,15 +71,14 @@ rcall("LREM", activeKey, 1, jobId)
 -- 4. Update attempts
 rcall("HSET", jobKey, "atm", attemptsMade)
 
--- 5. Check if paused
-local isPaused = rcall("HEXISTS", metaKey, "paused") == 1
+-- 5. Resolve the target list (paused, or at the global concurrency cap)
+local target, isPausedOrMaxed = getTargetQueueList(metaKey, activeKey, waitKey, pausedKey)
 
 -- 6. Move to wait or prioritized
 if priority > 0 then
   local score = getPriorityScore(priority, pcKey)
   rcall("ZADD", prioritizedKey, score, jobId)
 else
-  local target = isPaused and pausedKey or waitKey
   -- RPUSH puts retried jobs at the end (behind fresh jobs)
   rcall(pushCmd, target, jobId)
 end
@@ -88,6 +88,6 @@ rcall("XADD", eventsKey, "MAXLEN", "~", maxEvents, "*",
       "event", "waiting", "jobId", jobId, "prev", "failed")
 
 -- 8. Signal workers
-addBaseMarkerIfNeeded(markerKey, isPaused)
+addBaseMarkerIfNeeded(markerKey, isPausedOrMaxed)
 
 return 0
